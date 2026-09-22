@@ -20,12 +20,29 @@ const DEFAULT_SETTINGS = {
   systemInstruction: DEFAULT_SYSTEM_INSTRUCTION
 };
 
+// Heal legacy corrupted text redactions that were mistakenly converted to [REDACTED_IMAGE]
+function healRedactedImageTags(text) {
+  if (!text) return "";
+  const hasRealImages = /!\[[\s\S]*?\]\(|data:image\/|img-[a-z0-9]+/i.test(text);
+  return text.replace(/\|\|\[REDACTED_IMAGE\]\|\|/gi, (match, offset, fullStr) => {
+    // Check if inline on the same line as other non-whitespace text
+    const beforeLine = fullStr.slice(0, offset).split('\n').pop();
+    const afterLine = fullStr.slice(offset + match.length).split('\n')[0];
+    const isInline = (beforeLine && beforeLine.trim() !== '') || (afterLine && afterLine.trim() !== '');
+
+    if (isInline || !hasRealImages) {
+      return '||████████||';
+    }
+    return match;
+  });
+}
+
 // Mask secrets at database compilation level (Inspect Element Sniff-Proof)
 function maskSecrets(text) {
   if (!text) return "";
   return text.replace(/\|\|([\s\S]*?)\|\|/g, (match, p1) => {
-    // If secret contains an image tag, data Base64 URL, or legacy block characters, replace with clean placeholder tag
-    if (/!\[[\s\S]*?\]\(|data:image\/|img-/i.test(p1) || p1.includes("█")) {
+    // If secret contains an actual image markdown tag, data Base64 URL, or image ID
+    if (/!\[[\s\S]*?\]\(|data:image\/|img-[a-z0-9]+/i.test(p1)) {
       return `||[REDACTED_IMAGE]||`;
     }
     const masked = p1.replace(/[^\s]/g, "█");
@@ -182,9 +199,9 @@ const DB = {
     }
 
     const fallback = vic || raw || pub || entry.content || entry.body || entry.text || "";
-    entry.rawContent = raw || fallback;
-    entry.victorianContent = vic || fallback;
-    entry.publicContent = pub || maskSecrets(entry.victorianContent);
+    entry.rawContent = healRedactedImageTags(raw || fallback);
+    entry.victorianContent = healRedactedImageTags(vic || fallback);
+    entry.publicContent = healRedactedImageTags(pub || maskSecrets(entry.victorianContent));
     return entry;
   },
 
@@ -646,8 +663,11 @@ const Renderer = {
     const images = [];
     const publicRedactedBoxes = [];
 
+    // Heal legacy corrupted text redactions before image parsing
+    let cleanText = healRedactedImageTags(text);
+
     // Pass 1: Redacted Markdown image syntax ||![alt](url)||
-    let cleanText = text.replace(/\|\|!\[([\s\S]*?)\]\(\s*(data:image\/[^\s)]+|img-[^\s)]+|https?:\/\/[^\s)]+)\s*\)\|\|/gi, (match, altText, dataUrl) => {
+    cleanText = cleanText.replace(/\|\|!\[([\s\S]*?)\]\(\s*(data:image\/[^\s)]+|img-[^\s)]+|https?:\/\/[^\s)]+)\s*\)\|\|/gi, (match, altText, dataUrl) => {
       if (!reminisceUnlocked) {
         publicRedactedBoxes.push(true);
         return `%%JOURNALPUBLICREDACTEDX${publicRedactedBoxes.length - 1}%%`;
@@ -687,12 +707,8 @@ const Renderer = {
       return `%%JOURNALIMGTOKENX${images.length - 1}%%`;
     });
 
-    // Replace ||[REDACTED_IMAGE]|| tags and legacy 30+ █ block characters in public mode with placeholders
+    // Replace genuine ||[REDACTED_IMAGE]|| tags in public mode with placeholders
     cleanText = cleanText.replace(/\|\|\[REDACTED_IMAGE\]\|\|/gi, () => {
-      publicRedactedBoxes.push(true);
-      return `%%JOURNALPUBLICREDACTEDX${publicRedactedBoxes.length - 1}%%`;
-    });
-    cleanText = cleanText.replace(/(?:\|\|)?█{30,}(?:\|\|)?/g, () => {
       publicRedactedBoxes.push(true);
       return `%%JOURNALPUBLICREDACTEDX${publicRedactedBoxes.length - 1}%%`;
     });
