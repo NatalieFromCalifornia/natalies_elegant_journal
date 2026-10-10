@@ -37,6 +37,43 @@ function healRedactedImageTags(text) {
   });
 }
 
+// Check if content contains real unmasked secret text (not purely mask characters or image placeholders)
+function hasRealTextSecret(text) {
+  if (!text) return false;
+  const matches = text.match(/\|\|([\s\S]*?)\|\|/g);
+  if (!matches) return false;
+  return matches.some(m => {
+    const inner = m.slice(2, -2).trim();
+    return inner.length > 0 && !/^[\s█]+$/.test(inner) && inner !== "[REDACTED_IMAGE]";
+  });
+}
+
+// Find corresponding secret from rawContent to cross-heal a masked secret in victorianContent
+function findCorrespondingRawSecret(rawContent, victorianContent, secretMatch) {
+  if (!rawContent || !victorianContent || rawContent.includes('█')) return null;
+  const rawSecrets = rawContent.match(/\|\|([\s\S]*?)\|\|/g);
+  if (rawSecrets && rawSecrets.length > 0) {
+    const validRawSecrets = rawSecrets.map(s => s.slice(2, -2).trim()).filter(s => !s.includes('█') && s !== '[REDACTED_IMAGE]');
+    if (validRawSecrets.length > 0) {
+      const vicSecrets = victorianContent.match(/\|\|([\s\S]*?)\|\|/g) || [];
+      const idx = vicSecrets.indexOf(secretMatch);
+      if (idx !== -1 && idx < validRawSecrets.length) {
+        return validRawSecrets[idx];
+      }
+    }
+  }
+  return null;
+}
+
+// Wrap bare █ block characters that were previously unredacted back into ||██|| so they render as clean redacted blocks
+function wrapUnwrappedBlocks(text) {
+  if (!text) return "";
+  return text.replace(/\|\|[\s\S]*?\|\||█{2,}/g, match => {
+    if (match.startsWith("||")) return match;
+    return "||" + match + "||";
+  });
+}
+
 // Mask secrets at database compilation level (Inspect Element Sniff-Proof)
 function maskSecrets(text) {
   if (!text) return "";
@@ -118,15 +155,23 @@ function deduplicateEntries(entries) {
       const eTime = safeParseDate(e.updatedAt);
       const existTime = safeParseDate(existing.updatedAt);
 
+      // Secret text preservation rule: Real unmasked secrets must never be overwritten by masked █ blocks
+      const incomingHasRealVicSecret = hasRealTextSecret(e.victorianContent);
+      const existingHasRealVicSecret = hasRealTextSecret(existing.victorianContent);
+      const incomingHasRealRawSecret = hasRealTextSecret(e.rawContent);
+      const existingHasRealRawSecret = hasRealTextSecret(existing.rawContent);
+
       if (eTime > existTime) {
-        // Newer incoming entry replaces content, redactions, and annotations authoritatively
-        if (e.rawContent) existing.rawContent = e.rawContent;
-        if (e.victorianContent) existing.victorianContent = e.victorianContent;
+        // Newer incoming entry replaces content, but never overwrite real unmasked secrets with masked █ blocks
+        if (e.rawContent && (!existingHasRealRawSecret || incomingHasRealRawSecret)) existing.rawContent = e.rawContent;
+        if (e.victorianContent && (!existingHasRealVicSecret || incomingHasRealVicSecret)) existing.victorianContent = e.victorianContent;
         if (e.publicContent) existing.publicContent = e.publicContent;
         if (e.psychAnnotations !== undefined) existing.psychAnnotations = e.psychAnnotations;
         existing.updatedAt = e.updatedAt;
       } else if (existTime > eTime) {
-        // Existing entry is newer, keep existing content and annotations
+        // Existing entry is newer, keep existing content unless incoming has real unmasked secrets that were masked in existing
+        if (incomingHasRealRawSecret && !existingHasRealRawSecret) existing.rawContent = e.rawContent;
+        if (incomingHasRealVicSecret && !existingHasRealVicSecret) existing.victorianContent = e.victorianContent;
         if (!existing.rawContent && e.rawContent) existing.rawContent = e.rawContent;
         if (!existing.victorianContent && e.victorianContent) existing.victorianContent = e.victorianContent;
         if (!existing.publicContent && e.publicContent) existing.publicContent = e.publicContent;
@@ -135,8 +180,16 @@ function deduplicateEntries(entries) {
         if ((!existing.psychAnnotations || existing.psychAnnotations.length === 0) && e.psychAnnotations && e.psychAnnotations.length > 0) {
           existing.psychAnnotations = e.psychAnnotations;
         }
-        if (e.rawContent && !existing.rawContent) existing.rawContent = e.rawContent;
-        if (e.victorianContent && !existing.victorianContent) existing.victorianContent = e.victorianContent;
+        if (incomingHasRealRawSecret && !existingHasRealRawSecret) {
+          existing.rawContent = e.rawContent;
+        } else if (e.rawContent && !existing.rawContent) {
+          existing.rawContent = e.rawContent;
+        }
+        if (incomingHasRealVicSecret && !existingHasRealVicSecret) {
+          existing.victorianContent = e.victorianContent;
+        } else if (e.victorianContent && !existing.victorianContent) {
+          existing.victorianContent = e.victorianContent;
+        }
         if (e.publicContent && !existing.publicContent) existing.publicContent = e.publicContent;
       }
 
@@ -198,10 +251,12 @@ const DB = {
       }
     }
 
-    const fallback = vic || raw || pub || entry.content || entry.body || entry.text || "";
-    entry.rawContent = healRedactedImageTags(raw || fallback);
-    entry.victorianContent = healRedactedImageTags(vic || fallback);
-    entry.publicContent = healRedactedImageTags(pub || maskSecrets(entry.victorianContent));
+    const legacyFallback = entry.content || entry.body || entry.text || "";
+    const rawVal = raw || (vic ? vic : legacyFallback);
+    const vicVal = vic || (raw ? raw : legacyFallback);
+    entry.rawContent = rawVal ? healRedactedImageTags(rawVal) : "";
+    entry.victorianContent = vicVal ? healRedactedImageTags(vicVal) : "";
+    entry.publicContent = pub ? healRedactedImageTags(pub) : (entry.victorianContent ? maskSecrets(entry.victorianContent) : "");
     return entry;
   },
 
@@ -251,7 +306,7 @@ const DB = {
   getPrivateEntries() {
     const rawPrivate = this._getRawPrivateEntries();
     const publicList = this.getPublicEntries();
-    return deduplicateEntries([...publicList, ...rawPrivate]);
+    return deduplicateEntries([...rawPrivate, ...publicList]);
   },
   savePrivateEntries(entries) {
     const clean = deduplicateEntries(entries);
@@ -524,7 +579,7 @@ const DB = {
         }
       });
 
-      const mergedEntries = deduplicateEntries([...publicEntries, ...localEntries, ...cloudEntries]);
+      const mergedEntries = deduplicateEntries([...cloudEntries, ...localEntries, ...publicEntries]);
       this.savePrivateEntries(mergedEntries);
       if (onEntryStream) onEntryStream(mergedEntries);
       return mergedEntries;
@@ -665,6 +720,8 @@ const Renderer = {
 
     // Heal legacy corrupted text redactions before image parsing
     let cleanText = healRedactedImageTags(text);
+    // Wrap bare un-enclosed █ characters back into ||██|| so they render as clean redacted blocks
+    cleanText = wrapUnwrappedBlocks(cleanText);
 
     // Pass 1: Redacted Markdown image syntax ||![alt](url)||
     cleanText = cleanText.replace(/\|\|!\[([\s\S]*?)\]\(\s*(data:image\/[^\s)]+|img-[^\s)]+|https?:\/\/[^\s)]+)\s*\)\|\|/gi, (match, altText, dataUrl) => {
@@ -1221,8 +1278,7 @@ CORE ANALYTICAL DIRECTIVES:
       contents: [{ parts: [{ text: userPrompt }] }],
       systemInstruction: { parts: [{ text: PSYCH_SYSTEM_PROMPT }] },
       generationConfig: {
-        maxOutputTokens: 2048,
-        temperature: 0.7
+        maxOutputTokens: 2048
       },
       safetySettings: [
         { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
@@ -2377,9 +2433,42 @@ document.addEventListener("DOMContentLoaded", () => {
     const entry = DB.getPrivateEntries().find(e => e.id === cardId);
     if (entry) {
       const matchText = findMatchingSubstring(entry.victorianContent, `||${secretText}||`) || `||${secretText}||`;
+      let matchTarget = null;
       if (entry.victorianContent.includes(matchText)) {
-        const cleanUnredacted = matchText.replace(/^\|\|/, "").replace(/\|\|$/, "");
-        entry.victorianContent = entry.victorianContent.replace(matchText, cleanUnredacted);
+        matchTarget = matchText;
+      } else if (entry.victorianContent.includes(secretText)) {
+        matchTarget = secretText;
+      }
+
+      if (matchTarget) {
+        let cleanUnredacted = matchTarget.replace(/^\|\|/, "").replace(/\|\|$/, "");
+
+        // If the secret consists purely of █ mask characters or placeholder, DO NOT turn it into literal █ characters!
+        if (/^[\s█]+$/.test(cleanUnredacted) || cleanUnredacted === "[REDACTED_IMAGE]") {
+          // 1. Try finding original unmasked secret in rawContent if available
+          let restored = findCorrespondingRawSecret(entry.rawContent, entry.victorianContent, matchTarget);
+          if (!restored) {
+            // 2. Prompt user to restore original text
+            restored = prompt("This secret was masked in an earlier session. Enter the unredacted text to restore:", "");
+          }
+          if (restored && restored.trim() !== "") {
+            cleanUnredacted = restored.trim();
+          } else {
+            // User cancelled or left empty: keep secret safely redacted
+            UI.showNotification("Unredaction cancelled.");
+            hideFloatingRedact();
+            return;
+          }
+        }
+
+        entry.victorianContent = entry.victorianContent.replace(matchTarget, cleanUnredacted);
+        if (entry.rawContent) {
+          if (entry.rawContent.includes(matchTarget)) {
+            entry.rawContent = entry.rawContent.replace(matchTarget, cleanUnredacted);
+          } else if (entry.rawContent.includes(secretText) && /^[\s█]+$/.test(secretText)) {
+            entry.rawContent = entry.rawContent.replace(secretText, cleanUnredacted);
+          }
+        }
         await DB.saveEntry(entry, entry.rawContent, entry.victorianContent, true);
         renderTimeline();
         UI.showNotification("Secret unredacted.");
