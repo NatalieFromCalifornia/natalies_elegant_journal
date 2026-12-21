@@ -433,6 +433,8 @@ const DB = {
     const publicContent = maskSecrets(fullVictorianContent);
     const now = new Date().toISOString();
     const updatedAt = (preserveUpdatedAt && entry.updatedAt) ? entry.updatedAt : now;
+    // Keep the caller's object in step, so a later save or sync of it carries the new timestamp
+    entry.updatedAt = updatedAt;
 
     // 1. Create Public Schema
     const publicEntry = {
@@ -2469,7 +2471,7 @@ document.addEventListener("DOMContentLoaded", () => {
             entry.rawContent = entry.rawContent.replace(secretText, cleanUnredacted);
           }
         }
-        await DB.saveEntry(entry, entry.rawContent, entry.victorianContent, true);
+        await DB.saveEntry(entry, entry.rawContent, entry.victorianContent);
         renderTimeline();
         UI.showNotification("Secret unredacted.");
       }
@@ -2981,7 +2983,7 @@ document.addEventListener("DOMContentLoaded", () => {
         UI.showNotification("Image redacted.");
       }
 
-      await DB.saveEntry(entry, entry.rawContent, entry.victorianContent, true);
+      await DB.saveEntry(entry, entry.rawContent, entry.victorianContent);
       renderTimeline();
       return;
     }
@@ -3588,7 +3590,7 @@ document.addEventListener("DOMContentLoaded", () => {
         const privateEntries = DB.getPrivateEntries();
         for (const entry of privateEntries) {
           entry.psychAnnotations = [];
-          await DB.saveEntry(entry, entry.rawContent, entry.victorianContent, true);
+          await DB.saveEntry(entry, entry.rawContent, entry.victorianContent);
         }
 
         modalDeleteAnnotations.style.display = "none";
@@ -3669,7 +3671,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const noteObj = entry.psychAnnotations.find(n => n.id === noteId);
       if (noteObj) {
         noteObj.note = updatedText;
-        await DB.saveEntry(entry, entry.rawContent, entry.victorianContent, true);
+        await DB.saveEntry(entry, entry.rawContent, entry.victorianContent);
         PsychEngine.updateCardDOM(entry);
         UI.showNotification("Observation note updated.");
       }
